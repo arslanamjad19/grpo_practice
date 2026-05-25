@@ -28,13 +28,42 @@ def _noise_level_for_step(noise_level, step_index, reference: torch.Tensor):
 
     if noise_level.ndim == 0 or noise_level.numel() == 1:
         return noise_level.reshape(()), False
+    if noise_level.ndim > 1:
+        return noise_level, False
 
     index = torch.as_tensor(step_index, device=reference.device, dtype=torch.long)
-    if noise_level.numel() == index.numel():
-        selected = noise_level.reshape(-1)
+    flat_noise_level = noise_level.reshape(-1)
+    if index.numel() > 0 and int(index.max()) < flat_noise_level.numel():
+        # Treat 1-D vectors as timestep schedules. This is the DenseGRPO path.
+        # Per-sample noise values should be passed already broadcastable
+        # (e.g. [B, 1, 1, ...]) to avoid ambiguity when B == num_steps.
+        selected = flat_noise_level[index]
+    elif flat_noise_level.numel() == index.numel():
+        selected = flat_noise_level
     else:
-        selected = noise_level.reshape(-1)[index]
+        raise ValueError(
+            f"Cannot index noise_level with {flat_noise_level.numel()} values "
+            f"for {index.numel()} samples and step indices {index.tolist()}"
+        )
     return selected.view(-1, *([1] * (reference.ndim - 1))), is_schedule
+
+
+def predict_x0_from_velocity(
+    scheduler: FlowMatchEulerDiscreteScheduler,
+    model_output: torch.FloatTensor,
+    timestep: Union[float, torch.FloatTensor],
+    sample: torch.FloatTensor,
+) -> torch.FloatTensor:
+    """Project a flow-matching state to its clean-data estimate x_0."""
+    model_output = model_output.float()
+    sample = sample.float()
+    timestep = torch.as_tensor(timestep, device=sample.device)
+    if timestep.ndim == 0:
+        timestep = timestep.expand(sample.shape[0])
+    step_index = [scheduler.index_for_timestep(t) for t in timestep]
+    sigma = scheduler.sigmas[step_index].to(sample.device, sample.dtype)
+    sigma = sigma.view(-1, *([1] * (sample.ndim - 1)))
+    return sample - sigma * model_output
 
 def sde_step_with_logprob(
     self: FlowMatchEulerDiscreteScheduler,
@@ -96,11 +125,14 @@ def sde_step_with_logprob(
             )
             prev_sample = prev_sample_mean + std_dev_t * torch.sqrt(-1*dt) * variance_noise
 
+        scale = std_dev_t * torch.sqrt(-1 * dt)
+        safe_scale = torch.clamp(scale, min=1e-12)
         log_prob = (
-            -((prev_sample.detach() - prev_sample_mean) ** 2) / (2 * ((std_dev_t * torch.sqrt(-1*dt))**2))
-            - torch.log(std_dev_t * torch.sqrt(-1*dt))
-            - torch.log(torch.sqrt(2 * torch.as_tensor(math.pi)))
+            -((prev_sample.detach() - prev_sample_mean) ** 2) / (2 * (safe_scale**2))
+            - torch.log(safe_scale)
+            - torch.log(torch.sqrt(2 * torch.as_tensor(math.pi, device=sample.device)))
         )
+        log_prob = torch.where(scale <= 0, torch.zeros_like(log_prob), log_prob)
     
     elif sde_type == 'cps':
         psi_t, _ = _noise_level_for_step(noise_level, step_index, sample)

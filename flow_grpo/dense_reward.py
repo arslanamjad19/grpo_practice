@@ -36,6 +36,16 @@ import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
+
+def _normalize_ode_step_cap(n_steps: Optional[Union[int, str]]) -> Optional[int]:
+    if n_steps is None:
+        return None
+    if isinstance(n_steps, str):
+        if n_steps.lower() in {"t", "full", "all", "none"}:
+            return None
+        return int(n_steps)
+    return int(n_steps)
+
 # ---------------------------------------------------------------------------
 # 1.  Single ODE step (deterministic Euler, noise_level = 0)
 # ---------------------------------------------------------------------------
@@ -53,23 +63,21 @@ def _ode_euler_step(
         x_{t+Δt} = x_t + v(x_t, t) · Δt
     (std_dev_t = 0 so all stochastic terms vanish).
 
-    We reuse the existing SDE kernel to stay consistent with the rest of the
-    codebase without duplicating scheduler bookkeeping.
+    We compute the deterministic update directly instead of calling the
+    log-probability kernel with zero noise, which would otherwise create
+    divide-by-zero normal densities that are irrelevant for ODE denoising.
     """
-    from flow_grpo.diffusers_patch.sd3_sde_with_logprob import sde_step_with_logprob
-
     velocity = velocity.float()
     sample   = sample.float()
-
-    next_sample, _log_prob, _mean, _std = sde_step_with_logprob(
-        scheduler,
-        velocity,
-        timestep,
-        sample,
-        noise_level=0.0,   # ← pure ODE, no stochasticity
-        sde_type='sde',    # ← explicit: ensure SDE kinematics even if pipeline uses cps
-    )
-    return next_sample
+    timestep = torch.as_tensor(timestep, device=sample.device)
+    if timestep.ndim == 0:
+        timestep = timestep.expand(sample.shape[0])
+    step_index = [scheduler.index_for_timestep(t) for t in timestep]
+    prev_step_index = [step + 1 for step in step_index]
+    sigma = scheduler.sigmas[step_index].to(sample.device, sample.dtype)
+    sigma_prev = scheduler.sigmas[prev_step_index].to(sample.device, sample.dtype)
+    dt = (sigma_prev - sigma).view(-1, *([1] * (sample.ndim - 1)))
+    return sample + velocity * dt
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +132,7 @@ def ode_denoise_to_clean(
     # timesteps[step_idx:] are the remaining steps to run
     all_remaining = scheduler.timesteps[step_idx:]
     # Limit to n_steps if specified (paper Fig. 6c: n=2 is a good tradeoff)
+    n_steps = _normalize_ode_step_cap(n_steps)
     if n_steps is not None:
         all_remaining = all_remaining[:n_steps]
     remaining_timesteps = all_remaining
@@ -187,6 +196,36 @@ def decode_latent_to_image(
     image  = vae.decode(latent, return_dict=False)[0]
     image  = (image * 0.5 + 0.5).clamp(0.0, 1.0)
     return image.float()
+
+
+@torch.no_grad()
+def decode_flux_packed_latent_to_image(
+    pipeline,
+    latent: torch.Tensor,   # [B, seq, C]
+    height: int,
+    width: int,
+) -> torch.Tensor:
+    """Decode a packed FLUX latent trajectory state to a [0, 1] image tensor."""
+    latent = pipeline._unpack_latents(latent, height, width, pipeline.vae_scale_factor)
+    return decode_latent_to_image(latent, pipeline.vae)
+
+
+def apply_temporal_reward_mask(
+    dense_rewards: torch.Tensor,
+    mask_steps: int = 0,
+) -> torch.Tensor:
+    """
+    Force early, high-noise dense rewards to zero.
+
+    This is an optional VCDR-style guard for reward models that are unreliable
+    on very early ODE projections. `mask_steps` counts from the first sampled
+    denoising step, i.e. step 0 is the most noisy state.
+    """
+    if mask_steps <= 0:
+        return dense_rewards
+    masked = dense_rewards.clone()
+    masked[:, : min(mask_steps, masked.shape[1])] = 0
+    return masked
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +322,121 @@ def compute_trajectory_latent_rewards(
     return latent_rewards   # [B, T+1]
 
 
+@torch.no_grad()
+def ode_denoise_flux_to_clean(
+    latent_xt: torch.Tensor,              # [B, seq, C]
+    step_idx: int,
+    scheduler,
+    transformer,
+    prompt_embeds: torch.Tensor,
+    pooled_prompt_embeds: torch.Tensor,
+    image_ids: torch.Tensor,              # [seq, 3] or [B, seq, 3]
+    text_ids: Optional[torch.Tensor] = None,
+    guidance_scale: float = 1.0,
+    compute_dtype: torch.dtype = torch.bfloat16,
+    n_steps: Optional[int] = None,
+) -> torch.Tensor:
+    """Deterministically denoise a packed FLUX latent to its clean estimate."""
+    x = latent_xt.clone().float()
+    remaining_timesteps = scheduler.timesteps[step_idx:]
+    n_steps = _normalize_ode_step_cap(n_steps)
+    if n_steps is not None:
+        remaining_timesteps = remaining_timesteps[:n_steps]
+
+    if image_ids.ndim == 3:
+        image_ids = image_ids[0]
+    if text_ids is None:
+        text_ids = torch.zeros(
+            prompt_embeds.shape[1], 3, device=x.device, dtype=prompt_embeds.dtype
+        )
+    elif text_ids.ndim == 3:
+        text_ids = text_ids[0]
+
+    for t in remaining_timesteps:
+        t_batch = t.expand(x.shape[0]).to(x.device)
+        guidance = None
+        if getattr(transformer.config, "guidance_embeds", False):
+            guidance = torch.full(
+                [x.shape[0]], guidance_scale, device=x.device, dtype=torch.float32
+            )
+
+        with torch.autocast(
+            device_type=x.device.type,
+            dtype=compute_dtype,
+            enabled=(compute_dtype != torch.float32),
+        ):
+            velocity = transformer(
+                hidden_states=x.to(prompt_embeds.dtype),
+                timestep=t_batch.to(x.dtype) / 1000,
+                guidance=guidance,
+                pooled_projections=pooled_prompt_embeds,
+                encoder_hidden_states=prompt_embeds,
+                txt_ids=text_ids.to(device=x.device, dtype=prompt_embeds.dtype),
+                img_ids=image_ids.to(device=x.device, dtype=prompt_embeds.dtype),
+                return_dict=False,
+            )[0]
+
+        x = _ode_euler_step(scheduler, velocity.float(), t_batch, x)
+
+    return x
+
+
+@torch.no_grad()
+def compute_flux_trajectory_latent_rewards(
+    all_latents: torch.Tensor,              # [B, T+1, seq, C]
+    pipeline,
+    transformer,
+    reward_fn: Callable,
+    prompt_embeds: torch.Tensor,
+    pooled_prompt_embeds: torch.Tensor,
+    image_ids: torch.Tensor,
+    text_ids: Optional[torch.Tensor],
+    prompts: List[str],
+    prompt_metadata: List[dict],
+    height: int,
+    width: int,
+    guidance_scale: float = 1.0,
+    compute_dtype: torch.dtype = torch.bfloat16,
+    n_ode_steps: Optional[int] = None,
+) -> torch.Tensor:
+    """Compute DenseGRPO latent rewards for packed FLUX trajectories."""
+    B, T_plus_1, _seq, _channels = all_latents.shape
+    T = T_plus_1 - 1
+    device = all_latents.device
+
+    latent_rewards = torch.zeros(B, T_plus_1, device=device, dtype=torch.float32)
+    transformer.eval()
+
+    clean_latent = all_latents[:, T]
+    clean_image = decode_flux_packed_latent_to_image(pipeline, clean_latent, height, width)
+    term_dict, _ = reward_fn(clean_image, prompts, prompt_metadata, only_strict=True)
+    latent_rewards[:, T] = torch.as_tensor(
+        term_dict["avg"], device=device, dtype=torch.float32
+    )
+
+    for j in range(T - 1, -1, -1):
+        clean_j = ode_denoise_flux_to_clean(
+            latent_xt=all_latents[:, j],
+            step_idx=j,
+            scheduler=pipeline.scheduler,
+            transformer=transformer,
+            prompt_embeds=prompt_embeds,
+            pooled_prompt_embeds=pooled_prompt_embeds,
+            image_ids=image_ids,
+            text_ids=text_ids,
+            guidance_scale=guidance_scale,
+            compute_dtype=compute_dtype,
+            n_steps=n_ode_steps,
+        )
+        image_j = decode_flux_packed_latent_to_image(pipeline, clean_j, height, width)
+        r_dict, _ = reward_fn(image_j, prompts, prompt_metadata, only_strict=True)
+        latent_rewards[:, j] = torch.as_tensor(
+            r_dict["avg"], device=device, dtype=torch.float32
+        )
+
+    return latent_rewards
+
+
 # ---------------------------------------------------------------------------
 # 5.  Dense reward gains   ΔR^i_t = R^i_{t−1} − R^i_t   (Eq. 7)
 # ---------------------------------------------------------------------------
@@ -314,7 +468,8 @@ def compute_dense_rewards(
 
 def compute_dense_advantages(
     dense_rewards: torch.Tensor,    # [B, T]  (B = N_prompts × G)
-    group_size: int,                # G = samples per prompt
+    group_size: Optional[int] = None, # G = samples per prompt, used only when group_ids is absent
+    group_ids: Optional[Union[np.ndarray, torch.Tensor]] = None,
     adv_clip_max: float = 5.0,
     eps: float = 1e-8,
 ) -> torch.Tensor:
@@ -328,38 +483,66 @@ def compute_dense_advantages(
     here every denoising step has its **own** normalised advantage, enabling
     fine-grained credit assignment.
 
-    Args
-    ----
-    dense_rewards : [B, T]  where B = N_prompts × G.
-    group_size    : G, the number of samples generated per prompt.
-    adv_clip_max  : Symmetric clipping applied after normalisation.
-    eps           : Added to std for numerical stability.
+    `group_ids` should be provided when the sampler may shuffle repeated
+    prompt samples. Passing tokenized prompt ids with shape [B, L] is enough.
+    If `group_ids` is omitted, the function falls back to contiguous groups of
+    size `group_size`, matching the simpler paper notation.
 
     Returns
     -------
     advantages : [B, T]
     """
-    B, T = dense_rewards.shape
-    if B % group_size != 0:
-        raise ValueError(
-            f"Batch size B={B} must be divisible by group_size={group_size}"
+    input_is_tensor = torch.is_tensor(dense_rewards)
+    device = dense_rewards.device if input_is_tensor else None
+    rewards_np = (
+        dense_rewards.detach().float().cpu().numpy()
+        if input_is_tensor
+        else np.asarray(dense_rewards, dtype=np.float32)
+    )
+
+    if rewards_np.ndim != 2:
+        raise ValueError(f"dense_rewards must be [B, T], got {rewards_np.shape}")
+
+    B, T = rewards_np.shape
+    adv_np = np.zeros_like(rewards_np, dtype=np.float32)
+
+    if group_ids is not None:
+        ids_np = (
+            group_ids.detach().cpu().numpy()
+            if torch.is_tensor(group_ids)
+            else np.asarray(group_ids)
         )
+        if ids_np.shape[0] != B:
+            raise ValueError(
+                f"group_ids first dimension {ids_np.shape[0]} must match B={B}"
+            )
+        ids_np = ids_np.reshape(B, -1)
+        _, inverse = np.unique(ids_np, axis=0, return_inverse=True)
+        group_indices = [np.where(inverse == group_idx)[0] for group_idx in np.unique(inverse)]
+    else:
+        if group_size is None:
+            raise ValueError("Either group_ids or group_size must be provided")
+        if B % group_size != 0:
+            raise ValueError(
+                f"Batch size B={B} must be divisible by group_size={group_size}"
+            )
+        group_indices = [
+            np.arange(start, start + group_size)
+            for start in range(0, B, group_size)
+        ]
 
-    n_prompts = B // group_size
-
-    # [n_prompts, G, T]
-    r = dense_rewards.view(n_prompts, group_size, T)
-
-    # Per-group, per-timestep statistics
-    g_mean = r.mean(dim=1, keepdim=True)          # [n_prompts, 1, T]
-    g_std  = r.std(dim=1, keepdim=True) + eps     # [n_prompts, 1, T]
-
-    adv = (r - g_mean) / g_std                    # [n_prompts, G, T]
-    adv = adv.view(B, T)
+    for idx in group_indices:
+        group_rewards = rewards_np[idx]           # [G, T]
+        mean_t = group_rewards.mean(axis=0, keepdims=True)
+        std_t = group_rewards.std(axis=0, keepdims=True)
+        adv_np[idx] = (group_rewards - mean_t) / (std_t + eps)
 
     if adv_clip_max < float("inf"):
-        adv = adv.clamp(-adv_clip_max, adv_clip_max)
+        adv_np = np.clip(adv_np, -adv_clip_max, adv_clip_max)
 
+    adv = torch.as_tensor(adv_np, dtype=torch.float32)
+    if input_is_tensor:
+        adv = adv.to(device=device)
     return adv
 
 

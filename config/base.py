@@ -129,10 +129,23 @@ def get_config():
     dense_reward.enabled = False
     # one-step ODE x_0 prediction by default; set to None in Python configs for full remaining-step rollout.
     dense_reward.ode_num_steps = 1
+    dense_reward.n_ode_steps = 1
     dense_reward.reward_key = "avg"
+    # Optional number of earliest denoising steps whose dense reward gains are forced to zero.
+    dense_reward.mask_steps = 0
     # Optional calibrated psi(t). Provide either a list with sample.num_steps values or a JSON path {"psi": [...]}.
     dense_reward.psi_values = None
     dense_reward.psi_path = None
+    dense_reward.calibrate_psi = False
+    dense_reward.calibration_iters = 100
+    dense_reward.psi_init = 0.7
+    dense_reward.psi_eps1 = 2.0
+    dense_reward.psi_eps2 = 0.01
+    dense_reward.psi_min = 0.05
+    dense_reward.psi_max = 2.0
+    dense_reward.psi_save_path = "psi_schedule.npy"
+    # The paper fixes psi(t) after calibration. Keep online updates opt-in.
+    dense_reward.update_psi_online = False
     config.save_dir = ''
 
     ###### Per-Prompt Stat Tracking ######

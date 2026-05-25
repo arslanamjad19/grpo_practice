@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional, Union, Callable
 import torch
 import numpy as np
 from diffusers.pipelines.stable_diffusion_3.pipeline_stable_diffusion_3 import retrieve_timesteps
-from .sd3_sde_with_logprob import sde_step_with_logprob
+from .sd3_sde_with_logprob import predict_x0_from_velocity, sde_step_with_logprob
 
 def calculate_shift(
     image_seq_len,
@@ -42,6 +42,8 @@ def pipeline_with_logprob(
     callback_on_step_end_tensor_inputs: List[str] = ["latents"],
     max_sequence_length: int = 512,
     noise_level: float = 0.7,
+    noise_level_schedule: Optional[Union[List[float], torch.FloatTensor]] = None,
+    return_x0_latents: bool = False,
 ):
     height = height or self.default_sample_size * self.vae_scale_factor
     width = width or self.default_sample_size * self.vae_scale_factor
@@ -138,6 +140,7 @@ def pipeline_with_logprob(
     # 6. Prepare image embeddings
     all_latents = [latents]
     all_log_probs = []
+    trajectory_x0_latents = []
 
     # 7. Denoising loop
     self.scheduler.set_begin_index(0)
@@ -160,12 +163,22 @@ def pipeline_with_logprob(
                 return_dict=False,
             )[0]
             latents_dtype = latents.dtype
+            if return_x0_latents:
+                trajectory_x0_latents.append(
+                    predict_x0_from_velocity(
+                        self.scheduler,
+                        noise_pred.float(),
+                        t.unsqueeze(0).repeat(latents.shape[0]),
+                        latents.float(),
+                    )
+                )
+            step_noise_level = noise_level_schedule[i] if noise_level_schedule is not None else noise_level
             latents, log_prob, prev_latents_mean, std_dev_t = sde_step_with_logprob(
                 self.scheduler, 
                 noise_pred.float(), 
                 t.unsqueeze(0).repeat(latents.shape[0]), 
                 latents.float(),
-                noise_level=noise_level,
+                noise_level=step_noise_level,
             )
             if latents.dtype != latents_dtype:
                 latents = latents.to(latents_dtype)
@@ -184,4 +197,6 @@ def pipeline_with_logprob(
     # Offload all models
     self.maybe_free_model_hooks()
 
+    if return_x0_latents:
+        return image, all_latents, latent_image_ids, text_ids, all_log_probs, trajectory_x0_latents
     return image, all_latents, latent_image_ids, text_ids, all_log_probs

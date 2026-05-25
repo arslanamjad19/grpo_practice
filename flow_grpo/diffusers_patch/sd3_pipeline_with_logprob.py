@@ -5,7 +5,7 @@
 from typing import Any, Dict, List, Optional, Union
 import torch
 from diffusers.pipelines.stable_diffusion_3.pipeline_stable_diffusion_3 import retrieve_timesteps
-from .sd3_sde_with_logprob import sde_step_with_logprob
+from .sd3_sde_with_logprob import predict_x0_from_velocity, sde_step_with_logprob
 
 @torch.no_grad()
 def pipeline_with_logprob(
@@ -35,7 +35,9 @@ def pipeline_with_logprob(
     max_sequence_length: int = 256,
     skip_layer_guidance_scale: float = 2.8,
     noise_level: float = 0.7,
-    return_prev_sample_mean: bool = False
+    noise_level_schedule: Optional[Union[List[float], torch.FloatTensor]] = None,
+    return_prev_sample_mean: bool = False,
+    return_x0_latents: bool = False,
 ):
     height = height or self.default_sample_size * self.vae_scale_factor
     width = width or self.default_sample_size * self.vae_scale_factor
@@ -133,6 +135,7 @@ def pipeline_with_logprob(
     all_latents = [latents]
     all_log_probs = []
     all_prev_latents_mean = []
+    trajectory_x0_latents = []
 
     # 7. Denoising loop
     with self.progress_bar(total=num_inference_steps) as progress_bar:
@@ -159,13 +162,24 @@ def pipeline_with_logprob(
                 noise_pred = noise_pred_uncond + self.guidance_scale * (noise_pred_text - noise_pred_uncond)
                 
             latents_dtype = latents.dtype
+            timestep_batch = t.unsqueeze(0).repeat(latents.shape[0])
+            if return_x0_latents:
+                trajectory_x0_latents.append(
+                    predict_x0_from_velocity(
+                        self.scheduler,
+                        noise_pred.float(),
+                        timestep_batch,
+                        latents.float(),
+                    )
+                )
+            step_noise_level = noise_level_schedule[i] if noise_level_schedule is not None else noise_level
 
             latents, log_prob, prev_latents_mean, std_dev_t = sde_step_with_logprob(
                 self.scheduler, 
                 noise_pred.float(), 
-                t.unsqueeze(0), 
+                timestep_batch,
                 latents.float(),
-                noise_level=noise_level,
+                noise_level=step_noise_level,
             )
             
             all_latents.append(latents)
@@ -186,6 +200,10 @@ def pipeline_with_logprob(
     # Offload all models
     self.maybe_free_model_hooks()
 
+    if return_prev_sample_mean and return_x0_latents:
+        return image, all_latents, all_log_probs, all_prev_latents_mean, trajectory_x0_latents
     if return_prev_sample_mean:
         return image, all_latents, all_log_probs, all_prev_latents_mean
+    if return_x0_latents:
+        return image, all_latents, all_log_probs, trajectory_x0_latents
     return image, all_latents, all_log_probs

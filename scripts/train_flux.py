@@ -21,6 +21,13 @@ from transformers.integrations.deepspeed import (
 import numpy as np
 import flow_grpo.prompts
 import flow_grpo.rewards
+from flow_grpo.dense_reward import (
+    ExplorationSpaceCalibrator,
+    apply_temporal_reward_mask,
+    compute_dense_advantages,
+    compute_dense_rewards,
+    compute_flux_trajectory_latent_rewards,
+)
 from flow_grpo.stat_tracking import PerPromptStatTracker
 from flow_grpo.diffusers_patch.flux_pipeline_with_logprob import pipeline_with_logprob
 from flow_grpo.diffusers_patch.sd3_sde_with_logprob import sde_step_with_logprob
@@ -182,8 +189,65 @@ def create_generator(prompts, base_seed):
         generators.append(gen)
     return generators
 
+
+def config_get(config, path, default=None):
+    current = config
+    for key in path.split("."):
+        if current is None:
+            return default
+        try:
+            if key in current:
+                current = current[key]
+                continue
+        except (AttributeError, TypeError):
+            pass
+        if hasattr(current, key):
+            current = getattr(current, key)
+        else:
+            return default
+    return current
+
+
+def is_noise_schedule(noise_level):
+    if torch.is_tensor(noise_level):
+        return noise_level.numel() > 1
+    return isinstance(noise_level, (list, tuple, np.ndarray)) and len(noise_level) > 1
+
+
+def noise_level_at(noise_level, step_idx):
+    if is_noise_schedule(noise_level):
+        return noise_level[step_idx]
+    return noise_level
+
+
+def resolve_noise_level(config, num_steps, device):
+    psi = config_get(config, "dense_reward.psi_values", None)
+    if psi is None:
+        psi = config_get(config, "sample.noise_level_schedule", None)
+    psi_path = config_get(config, "dense_reward.psi_path", None)
+    if psi_path:
+        if psi_path.endswith(".npy"):
+            psi = np.load(psi_path)
+        else:
+            with open(psi_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            psi = payload["psi"] if isinstance(payload, dict) else payload
+    if psi is None:
+        return config.sample.noise_level
+    psi = torch.as_tensor(psi, device=device, dtype=torch.float32)
+    if psi.numel() != num_steps:
+        raise ValueError(f"psi(t) must contain {num_steps} values, got {psi.numel()}")
+    return psi
+
+
+def dense_ode_steps(config):
+    value = config_get(config, "dense_reward.ode_num_steps", None)
+    if value is None:
+        value = config_get(config, "dense_reward.n_ode_steps", None)
+    return value
+
         
-def compute_log_prob(transformer, pipeline, sample, j, config):
+def compute_log_prob(transformer, pipeline, sample, j, config, noise_level=None):
     packed_noisy_model_input = sample["latents"][:, j]
     device = packed_noisy_model_input.device
     dtype = packed_noisy_model_input.dtype
@@ -192,6 +256,11 @@ def compute_log_prob(transformer, pipeline, sample, j, config):
         guidance = guidance.expand(packed_noisy_model_input.shape[0])
     else:
         guidance = None
+    txt_ids = sample.get("text_ids", None)
+    if txt_ids is None:
+        txt_ids = torch.zeros(sample["prompt_embeds"].shape[1], 3, device=device, dtype=dtype)
+    elif txt_ids.ndim == 3:
+        txt_ids = txt_ids[0]
 
     # Predict the noise residual
     model_pred = transformer(
@@ -200,7 +269,7 @@ def compute_log_prob(transformer, pipeline, sample, j, config):
         guidance=guidance,
         pooled_projections=sample["pooled_prompt_embeds"],
         encoder_hidden_states=sample["prompt_embeds"],
-        txt_ids= torch.zeros(sample["prompt_embeds"].shape[1], 3).to(device=device, dtype=dtype),
+        txt_ids=txt_ids,
         img_ids=sample["image_ids"][0],
         return_dict=False,
     )[0]
@@ -211,7 +280,7 @@ def compute_log_prob(transformer, pipeline, sample, j, config):
         sample["timesteps"][:, j],
         sample["latents"][:, j].float(),
         prev_sample=sample["next_latents"][:, j].float(),
-        noise_level=config.sample.noise_level,
+        noise_level=noise_level_at(config.sample.noise_level if noise_level is None else noise_level, j),
     )
 
     return prev_sample, log_prob, prev_sample_mean, std_dev_t
@@ -594,6 +663,92 @@ def main(_):
     global_step = 0
     train_iter = iter(train_dataloader)
 
+    if getattr(config, "dense_reward", None) and config.dense_reward.enabled:
+        calibrator = ExplorationSpaceCalibrator(
+            num_steps=config.sample.num_steps,
+            initial_psi=config.dense_reward.psi_init,
+            eps1=config.dense_reward.psi_eps1,
+            eps2=config.dense_reward.psi_eps2,
+            psi_min=config.dense_reward.psi_min,
+            psi_max=config.dense_reward.psi_max,
+        )
+
+        if os.path.exists(config.dense_reward.psi_save_path):
+            calibrator.load(config.dense_reward.psi_save_path)
+        elif config.dense_reward.calibrate_psi:
+            pipeline.transformer.eval()
+            for _ in tqdm(
+                range(config.dense_reward.calibration_iters),
+                desc="Calibrating ψ(t)",
+                disable=not accelerator.is_local_main_process,
+            ):
+                cal_prompts, cal_meta = next(train_iter)
+                cal_embeds, cal_pooled = compute_text_embeddings(
+                    cal_prompts,
+                    text_encoders,
+                    tokenizers,
+                    max_sequence_length=128,
+                    device=accelerator.device,
+                )
+                with autocast():
+                    with torch.no_grad():
+                        _, cal_latents, cal_image_ids, cal_text_ids, _ = pipeline_with_logprob(
+                            pipeline,
+                            prompt_embeds=cal_embeds,
+                            pooled_prompt_embeds=cal_pooled,
+                            num_inference_steps=config.sample.num_steps,
+                            guidance_scale=config.sample.guidance_scale,
+                            output_type="pt",
+                            height=config.resolution,
+                            width=config.resolution,
+                            noise_level_schedule=calibrator.get_all_noise_levels(),
+                        )
+                cal_latents = torch.stack(cal_latents, dim=1)
+                cal_lat_rewards = compute_flux_trajectory_latent_rewards(
+                    all_latents=cal_latents,
+                    pipeline=pipeline,
+                    transformer=unwrap_model(transformer, accelerator),
+                    reward_fn=reward_fn,
+                    prompt_embeds=cal_embeds,
+                    pooled_prompt_embeds=cal_pooled,
+                    image_ids=cal_image_ids,
+                    text_ids=cal_text_ids,
+                    prompts=cal_prompts,
+                    prompt_metadata=cal_meta,
+                    height=config.resolution,
+                    width=config.resolution,
+                    guidance_scale=config.sample.guidance_scale,
+                    compute_dtype=inference_dtype,
+                    n_ode_steps=dense_ode_steps(config),
+                )
+                cal_dense = apply_temporal_reward_mask(
+                    compute_dense_rewards(cal_lat_rewards),
+                    mask_steps=config_get(config, "dense_reward.mask_steps", 0),
+                )
+                cal_dense_np = accelerator.gather(cal_dense).cpu().numpy()
+                if accelerator.is_main_process:
+                    calibrator.update(cal_dense_np)
+                psi_tensor = torch.tensor(
+                    calibrator.get_all_noise_levels()
+                    if accelerator.is_main_process
+                    else [0.0] * config.sample.num_steps,
+                    device=accelerator.device,
+                    dtype=torch.float32,
+                )
+                psi_tensor = accelerator.broadcast(psi_tensor, from_process=0)
+                calibrator.psi = psi_tensor.cpu().numpy()
+
+            if accelerator.is_main_process:
+                calibrator.save(config.dense_reward.psi_save_path)
+            accelerator.wait_for_everyone()
+            if not accelerator.is_main_process:
+                calibrator.load(config.dense_reward.psi_save_path)
+
+        logger.info("Using DenseGRPO noise_level schedule: %s", calibrator.get_all_noise_levels())
+    else:
+        calibrator = None
+        logger.info("DenseGRPO disabled — using Flow-GRPO sparse reward.")
+
     while True:
         #################### EVAL ####################
         pipeline.transformer.eval()
@@ -606,6 +761,11 @@ def main(_):
         pipeline.transformer.eval()
         samples = []
         prompts = []
+        use_dense_reward = getattr(config, "dense_reward", None) and getattr(config.dense_reward, "enabled", False)
+        if calibrator is not None:
+            epoch_noise_level = calibrator.get_all_noise_levels()
+        else:
+            epoch_noise_level = resolve_noise_level(config, config.sample.num_steps, accelerator.device)
         for i in tqdm(
             range(config.sample.num_batches_per_epoch),
             desc=f"Epoch {epoch}: sampling",
@@ -647,6 +807,7 @@ def main(_):
                         height=config.resolution,
                         width=config.resolution, 
                         noise_level=config.sample.noise_level,
+                        noise_level_schedule=epoch_noise_level if is_noise_schedule(epoch_noise_level) else None,
                         generator=generator
                 )
 
@@ -662,23 +823,53 @@ def main(_):
             # yield to to make sure reward computation starts
             time.sleep(0)
 
-            samples.append(
-                {
-                    "prompt_ids": prompt_ids,
-                    "prompt_embeds": prompt_embeds,
-                    "pooled_prompt_embeds": pooled_prompt_embeds,
-                    "image_ids": image_ids.unsqueeze(0).repeat(len(prompt_ids),1,1),
-                    "timesteps": timesteps,
-                    "latents": latents[
-                        :, :-1
-                    ],  # each entry is the latent before timestep t
-                    "next_latents": latents[
-                        :, 1:
-                    ],  # each entry is the latent after timestep t
-                    "log_probs": log_probs,
-                    "rewards": rewards,
-                }
-            )
+            dense_rewards = None
+            if use_dense_reward:
+                with torch.no_grad():
+                    latent_rewards = compute_flux_trajectory_latent_rewards(
+                        all_latents=latents,
+                        pipeline=pipeline,
+                        transformer=unwrap_model(pipeline.transformer, accelerator),
+                        reward_fn=reward_fn,
+                        prompt_embeds=prompt_embeds,
+                        pooled_prompt_embeds=pooled_prompt_embeds,
+                        image_ids=image_ids,
+                        text_ids=text_ids,
+                        prompts=prompts,
+                        prompt_metadata=prompt_metadata,
+                        height=config.resolution,
+                        width=config.resolution,
+                        guidance_scale=config.sample.guidance_scale,
+                        compute_dtype=inference_dtype,
+                        n_ode_steps=dense_ode_steps(config),
+                    )
+                dense_rewards = apply_temporal_reward_mask(
+                    compute_dense_rewards(latent_rewards),
+                    mask_steps=config_get(config, "dense_reward.mask_steps", 0),
+                )
+                dense_rewards = dense_rewards[:, :num_train_timesteps].detach()
+                latent_rewards = latent_rewards.detach()
+
+            sample = {
+                "prompt_ids": prompt_ids,
+                "prompt_embeds": prompt_embeds,
+                "pooled_prompt_embeds": pooled_prompt_embeds,
+                "image_ids": image_ids.unsqueeze(0).repeat(len(prompt_ids),1,1),
+                "text_ids": text_ids.unsqueeze(0).repeat(len(prompt_ids),1,1),
+                "timesteps": timesteps,
+                "latents": latents[
+                    :, :-1
+                ],  # each entry is the latent before timestep t
+                "next_latents": latents[
+                    :, 1:
+                ],  # each entry is the latent after timestep t
+                "log_probs": log_probs,
+                "rewards": rewards,
+            }
+            if use_dense_reward:
+                sample["dense_rewards"] = dense_rewards
+                sample["latent_rewards"] = latent_rewards
+            samples.append(sample)
 
         # wait for all rewards to be computed
         for sample in tqdm(
@@ -735,8 +926,12 @@ def main(_):
                     step=global_step,
                 )
         samples["rewards"]["ori_avg"] = samples["rewards"]["avg"]
-        # The purpose of repeating `adv` along the timestep dimension here is to make it easier to introduce timestep-dependent advantages later, such as adding a KL reward.
-        samples["rewards"]["avg"] = samples["rewards"]["avg"].unsqueeze(1).repeat(1, num_train_timesteps)
+        if use_dense_reward:
+            samples["rewards"]["latent_avg"] = samples["latent_rewards"][:, -1]
+            samples["rewards"]["avg"] = samples["dense_rewards"]
+        else:
+            # The purpose of repeating `adv` along the timestep dimension here is to make it easier to introduce timestep-dependent advantages later, such as adding a KL reward.
+            samples["rewards"]["avg"] = samples["rewards"]["avg"].unsqueeze(1).repeat(1, num_train_timesteps)
         # gather rewards across processes
         gathered_rewards = {key: accelerator.gather(value) for key, value in samples["rewards"].items()}
         gathered_rewards = {key: value.cpu().numpy() for key, value in gathered_rewards.items()}
@@ -750,8 +945,32 @@ def main(_):
                 step=global_step,
             )
 
-        # per-prompt mean/std tracking
-        if config.per_prompt_stat_tracking:
+        if use_dense_reward:
+            prompt_group_ids = accelerator.gather(samples["prompt_ids"]).cpu().numpy()
+            advantages = compute_dense_advantages(
+                dense_rewards=torch.as_tensor(gathered_rewards["avg"]),
+                group_ids=prompt_group_ids,
+                group_size=config.sample.num_image_per_prompt,
+                adv_clip_max=config.train.adv_clip_max,
+            ).cpu().numpy()
+
+            if calibrator is not None and config_get(config, "dense_reward.update_psi_online", False):
+                if accelerator.is_main_process:
+                    calibrator.update(gathered_rewards["avg"])
+                psi_tensor = torch.tensor(
+                    calibrator.get_all_noise_levels()
+                    if accelerator.is_main_process
+                    else [0.0] * config.sample.num_steps,
+                    device=accelerator.device,
+                    dtype=torch.float32,
+                )
+                psi_tensor = accelerator.broadcast(psi_tensor, from_process=0)
+                calibrator.psi = psi_tensor.cpu().numpy()
+
+            if accelerator.is_main_process and calibrator is not None:
+                wandb.log(calibrator.wandb_log_dict(prefix="psi"), step=global_step)
+        elif config.per_prompt_stat_tracking:
+            # per-prompt mean/std tracking
             # gather the prompts across processes
             prompt_ids = accelerator.gather(samples["prompt_ids"]).cpu().numpy()
             prompts = pipeline.tokenizer.batch_decode(
@@ -791,6 +1010,10 @@ def main(_):
 
         del samples["rewards"]
         del samples["prompt_ids"]
+        if "dense_rewards" in samples:
+            del samples["dense_rewards"]
+        if "latent_rewards" in samples:
+            del samples["latent_rewards"]
 
         total_batch_size, num_timesteps = samples["timesteps"].shape
 
@@ -832,11 +1055,15 @@ def main(_):
                 ):
                     with accelerator.accumulate(transformer):
                         with autocast():
-                            prev_sample, log_prob, prev_sample_mean, std_dev_t = compute_log_prob(transformer, pipeline, sample, j, config)
+                            prev_sample, log_prob, prev_sample_mean, std_dev_t = compute_log_prob(
+                                transformer, pipeline, sample, j, config, noise_level=epoch_noise_level
+                            )
                             if config.train.beta > 0:
                                 with torch.no_grad():
                                     with transformer.module.disable_adapter():
-                                        _, _, prev_sample_mean_ref, _ = compute_log_prob(transformer, pipeline, sample, j, config)
+                                        _, _, prev_sample_mean_ref, _ = compute_log_prob(
+                                            transformer, pipeline, sample, j, config, noise_level=epoch_noise_level
+                                        )
 
                         # grpo logic
                         advantages = torch.clamp(
@@ -845,7 +1072,6 @@ def main(_):
                             config.train.adv_clip_max,
                         )
                         ratio = torch.exp(log_prob - sample["log_probs"][:, j])
-                        print("ratio", ratio)
                         unclipped_loss = -advantages * ratio
                         clipped_loss = -advantages * torch.clamp(
                             ratio,
@@ -922,4 +1148,3 @@ def main(_):
         
 if __name__ == "__main__":
     app.run(main)
-

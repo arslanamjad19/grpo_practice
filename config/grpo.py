@@ -1020,6 +1020,8 @@ def __add_densegrpo(config, name):
     config.dense_reward = ml_collections.ConfigDict()
     config.dense_reward.enabled = True
     config.dense_reward.n_ode_steps = 2
+    config.dense_reward.ode_num_steps = 2
+    config.dense_reward.mask_steps = 0
     config.dense_reward.calibrate_psi = True
     config.dense_reward.psi_init = config.sample.noise_level if hasattr(config.sample, 'noise_level') else 0.7
     config.dense_reward.psi_eps1 = 2.0
@@ -1028,6 +1030,7 @@ def __add_densegrpo(config, name):
     config.dense_reward.psi_max = 2.0
     config.dense_reward.psi_save_path = f"psi_schedule_{name}.npy"
     config.dense_reward.calibration_iters = 200
+    config.dense_reward.update_psi_online = False
     return config
 
 def densegrpo_pickscore_sd3():
@@ -1035,6 +1038,9 @@ def densegrpo_pickscore_sd3():
 
 def densegrpo_geneval_sd3():
     return __add_densegrpo(geneval_sd3(), "geneval_sd3")
+
+def densegrpo_ocr_sd3():
+    return __add_densegrpo(general_ocr_sd3(), "ocr_sd3")
 
 def densegrpo_pickscore_flux():
     return __add_densegrpo(pickscore_flux(), "pickscore_flux")
